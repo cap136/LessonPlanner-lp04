@@ -36,7 +36,7 @@ function newKey(){PropertiesService.getScriptProperties().setProperty('LP_KEY',U
 /* ---------- the website talks to these ---------- */
 var API_={ping:function(){return {sheet:book_().getName()}},getConfig:function(){return settings_()},
   getLibrary:getLibrary,getPlans:getPlans,getStandards:getStandards,savePlan:savePlan,savePlanResources:savePlanResources,
-  saveWording:saveWording,fileForPrint:fileForPrint,getPreviewMapPlanner:getPreviewMapPlanner};
+  saveWording:saveWording,fileForPrint:fileForPrint,getPreviewMapPlanner:getPreviewMapPlanner,findPreviews:findPreviews};
 function out_(o){return ContentService.createTextOutput(JSON.stringify(o)).setMimeType(ContentService.MimeType.JSON)}
 function same_(a,b){a=String(a||'');b=String(b||'');if(!a||!b||a.length!==b.length)return false;var d=0;for(var i=0;i<a.length;i++)d|=a.charCodeAt(i)^b.charCodeAt(i);return d===0}
 function doPost(e){try{var q=JSON.parse((e&&e.postData&&e.postData.contents)||'{}');
@@ -83,17 +83,99 @@ function pack_(b,name){var by=b.getBytes();if(by.length>45*1024*1024)return {ok:
 function authorizePrintDay(){DriveApp.getRootFolder();UrlFetchApp.fetch('https://www.google.com',{muteHttpExceptions:true});return 'ok'}
 
 function getPreviewMapPlanner() {
+  var out = {};
+  // 1) the Preview Cache tab (filled by findPreviews as you browse the site)
+  var c = book_().getSheetByName(PV_CACHE_);
+  if (c && c.getLastRow() > 1) c.getRange(2, 1, c.getLastRow() - 1, 2).getDisplayValues().forEach(function (r) {
+    var l = String(r[0]).trim(), img = String(r[1]).trim();
+    if (l) out[pvHashPlanner_(l)] = /^https?:/i.test(img) ? img : 'none';
+  });
+  // 2) the All Resources "Preview Image" column wins over the cache
   var sh = book_().getSheetByName('All Resources');
-  if (!sh || sh.getLastRow() < 2) return {};
+  if (!sh || sh.getLastRow() < 2) return out;
   var head = sh.getRange(1, 1, 1, sh.getLastColumn()).getDisplayValues()[0].map(function (h) { return String(h).trim(); });
   var cl = head.indexOf('Link'), cp = head.indexOf('Preview Image');
-  if (cl < 0 || cp < 0) return {};
-  var out = {};
+  if (cl < 0 || cp < 0) return out;
   sh.getRange(2, 1, sh.getLastRow() - 1, head.length).getDisplayValues().forEach(function (r) {
     var img = String(r[cp]).trim();
     if (img && img !== 'none' && /^https?:/i.test(img)) out[pvHashPlanner_(String(r[cl]).trim())] = img;
   });
   return out;
+}
+
+/* ---------- cover pictures from the resource's own web page ----------
+   Reads the picture a site picks for link previews (og:image / twitter:image),
+   like a TPT product cover. findPreviews is called by the site for the cards on
+   screen and saves what it finds to the "Preview Cache" tab, so every device
+   gets the same pictures. Run fillPreviewImages from the editor to fill the
+   All Resources "Preview Image" column in one go (run it again to keep going). */
+var PV_CACHE_ = 'Preview Cache';
+function pageImage_(html, base) {
+  html = String(html || '').slice(0, 300000);
+  var pats = [
+    /<meta[^>]+(?:property|name)=["'](?:og:image(?::secure_url)?|twitter:image(?::src)?)["'][^>]*content=["']([^"']+)["']/i,
+    /<meta[^>]+content=["']([^"']+)["'][^>]*(?:property|name)=["'](?:og:image(?::secure_url)?|twitter:image(?::src)?)["']/i,
+    /<link[^>]+rel=["']image_src["'][^>]*href=["']([^"']+)["']/i
+  ];
+  for (var i = 0; i < pats.length; i++) {
+    var m = html.match(pats[i]);
+    if (m) {
+      var u = m[1].replace(/&amp;/g, '&').trim();
+      if (/^\/\//.test(u)) u = 'https:' + u;
+      else if (/^\//.test(u)) { var o = String(base).match(/^https?:\/\/[^\/]+/); u = o ? o[0] + u : ''; }
+      if (/^https?:/i.test(u)) return u;
+    }
+  }
+  return '';
+}
+function lookUp_(links) {
+  var reqs = links.map(function (u) { return { url: u, muteHttpExceptions: true, followRedirects: true,
+    headers: { 'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120 Safari/537.36' } }; });
+  var res = [];
+  try { res = UrlFetchApp.fetchAll(reqs); } catch (e) {
+    res = reqs.map(function (r) { try { return UrlFetchApp.fetch(r.url, r); } catch (x) { return null; } });
+  }
+  var out = {};
+  links.forEach(function (u, i) {
+    var r = res[i], img = '';
+    try { if (r && r.getResponseCode() < 400) img = pageImage_(r.getContentText(), u); } catch (e) {}
+    out[u] = img;
+  });
+  return out;
+}
+function findPreviews(links) {
+  links = (links || []).map(function (l) { return String(l).trim(); }).filter(function (l) { return /^https?:/i.test(l); }).slice(0, 20);
+  if (!links.length) return {};
+  var b = book_(), c = b.getSheetByName(PV_CACHE_);
+  if (!c) { c = b.insertSheet(PV_CACHE_); c.getRange(1, 1, 1, 3).setValues([['Link', 'Preview Image', 'Checked']]).setFontWeight('bold'); c.setFrozenRows(1); }
+  var have = {};
+  if (c.getLastRow() > 1) c.getRange(2, 1, c.getLastRow() - 1, 2).getDisplayValues().forEach(function (r) { have[String(r[0]).trim()] = String(r[1]).trim(); });
+  var out = {}, todo = [];
+  links.forEach(function (l) { if (l in have) out[l] = /^https?:/i.test(have[l]) ? have[l] : ''; else todo.push(l); });
+  if (todo.length) {
+    var found = lookUp_(todo), now = Utilities.formatDate(new Date(), 'America/New_York', 'yyyy-MM-dd');
+    var rows = todo.map(function (l) { out[l] = found[l]; return [l, found[l] || 'none', now]; });
+    var l = LockService.getScriptLock(); l.waitLock(15000);
+    try { c.getRange(c.getLastRow() + 1, 1, rows.length, 3).setNumberFormat('@').setValues(rows); } finally { l.releaseLock(); }
+  }
+  return out;
+}
+function fillPreviewImages() {
+  var sh = book_().getSheetByName('All Resources'), start = Date.now();
+  var head = sh.getRange(1, 1, 1, sh.getLastColumn()).getDisplayValues()[0].map(function (h) { return String(h).trim(); });
+  var cl = head.indexOf('Link'), cp = head.indexOf('Preview Image');
+  if (cp < 0) { cp = head.length; sh.getRange(1, cp + 1).setValue('Preview Image').setFontWeight('bold'); }
+  var n = sh.getLastRow() - 1; if (n < 1) return;
+  var links = sh.getRange(2, cl + 1, n, 1).getDisplayValues(), pics = sh.getRange(2, cp + 1, n, 1).getDisplayValues();
+  var skip = /dropbox\.com|canva\.com|google\.com|youtube\.com|youtu\.be|n2y\.com|wakelet\.com|padlet\.com|boomlearning\.com/i;
+  var todo = [];
+  for (var i = 0; i < n; i++) { var u = String(links[i][0]).trim(); if (/^https?:/i.test(u) && !String(pics[i][0]).trim() && !skip.test(u)) todo.push(i); }
+  var done = 0;
+  while (todo.length && Date.now() - start < 270000) {
+    var part = todo.splice(0, 20), found = lookUp_(part.map(function (i) { return String(links[i][0]).trim(); }));
+    part.forEach(function (i) { var img = found[String(links[i][0]).trim()] || 'none'; sh.getRange(i + 2, cp + 1).setValue(img); done++; });
+  }
+  Logger.log('Filled ' + done + ' preview pictures. ' + (todo.length ? todo.length + ' left: run fillPreviewImages again.' : 'All done.'));
 }
 function pvHashPlanner_(s) {
   var h = 5381;

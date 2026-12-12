@@ -406,12 +406,21 @@ function flow(){var k=cl();$('flow').innerHTML=PARTS.map(function(pt){var r=k.fi
 </style>
 <script type="text/plain" data-app>
 (function () {
-  var MAP = {}, loaded = false;
+  /* Where each resource card's picture comes from, in order:
+     1. a saved cover picture (your sheet's Preview Image column, the Preview Cache tab, or the banks)
+     2. YouTube video thumbnail
+     3. Google Drive / Docs file thumbnail (works when you are signed in and can open the file)
+     4. a screenshot of the web page (free WordPress screenshot service)
+     5. a subject icon (sign-in sites like Dropbox and Canva)
+     In Google Sheet mode, cover pictures for the cards on screen are looked up in the
+     background (findPreviews in the Connect script) and saved to the Preview Cache tab. */
+  var MAP = {}, loaded = false, VER = 1, ASKED = {}, CANFIND = true, SHOTS = {};
+  try { SHOTS = JSON.parse(localStorage.getItem('lp:shots') || '{}'); } catch (e) {}
   var on = true;
   try { on = localStorage.getItem('pvPictures') !== 'off'; } catch (e) {}
   if (!on) document.body.classList.add('pv-off');
 
-  // Same hash as pvHash_() in Previews.gs
+  // Same hash as pvHashPlanner_() in the Connect script
   function hash(s) { var h = 5381; for (var i = 0; i < s.length; i++) h = ((h * 33) ^ s.charCodeAt(i)) >>> 0; return h.toString(36); }
 
   // Subject icon + tint when there's no picture
@@ -450,7 +459,20 @@ function flow(){var k=cl();$('flow').innerHTML=PARTS.map(function(pt){var r=k.fi
     if (/dropbox/.test(h)) return /\/fo\//.test(u) ? 'Dropbox folder' : 'Dropbox file';
     if (/canva/.test(h)) return 'Canva';
     if (/docs\.google|drive\.google/.test(h)) return 'Google';
+    if (/youtube|youtu\.be/.test(h)) return 'YouTube';
     return h;
+  }
+  // sites that only show a sign-in page to a screenshot
+  var NOSHOT = /(^|\.)(dropbox\.com|canva\.com|n2y\.com|wakelet\.com|padlet\.com|boomlearning\.com|script\.google\.com|accounts\.google\.com|google\.com)$/i;
+  function ytId(u) { var m = String(u).match(/(?:youtube\.com\/(?:watch\?(?:.*&)?v=|embed\/|shorts\/)|youtu\.be\/)([\w-]{11})/); return m ? m[1] : ''; }
+  function driveId(u) { if (!/(docs|drive)\.google\.com/.test(u)) return ''; var m = String(u).match(/\/d\/([\w-]{20,})/) || String(u).match(/[?&]id=([\w-]{20,})/); return m ? m[1] : ''; }
+  function shotUrl(u) { return 'https://s0.wp.com/mshots/v1/' + encodeURIComponent(u) + '?w=600&h=450'; }
+  // what to show besides a saved cover picture: [url, kind]
+  function fallback(href) {
+    var y = ytId(href); if (y) return ['https://i.ytimg.com/vi/' + y + '/hqdefault.jpg', 'cover'];
+    var d = driveId(href); if (d) return ['https://drive.google.com/thumbnail?id=' + d + '&sz=w600', 'shot'];
+    if (NOSHOT.test(host(href))) return null;
+    return [shotUrl(href), 'mshot'];
   }
 
   function linkOf(card) {
@@ -459,27 +481,60 @@ function flow(){var k=cl();$('flow').innerHTML=PARTS.map(function(pt){var r=k.fi
     return '';
   }
   function decorate(card) {
-    if (card.getAttribute('data-pv') === (loaded ? '2' : '1')) return;
+    if (card.getAttribute('data-pv') === String(VER)) return;
     var href = linkOf(card);
     if (!href) return;
-    var old = card.querySelector(':scope > .pv-thumb'); if (old) old.remove();
-    card.setAttribute('data-pv', loaded ? '2' : '1');
+    var old = card.querySelector(':scope > .pv-thumb');
     var src = MAP[hash(href.trim())];
+    if (src === 'none') src = '';
+    var fb = src ? null : fallback(href);
+    var want = src || (fb ? fb[0] : 'icon');
+    card.setAttribute('data-pv', String(VER));
+    if (old && old.getAttribute('data-src') === want) return;   // same picture already showing
+    if (old) old.remove();
     var a = document.createElement('a');
     a.className = 'pv-thumb'; a.href = href; a.target = '_blank'; a.rel = 'noopener'; a.setAttribute('aria-hidden', 'true'); a.tabIndex = -1;
+    a.setAttribute('data-src', want);
     var ic = iconFor(card);
     var iconHtml = '<div class="pv-ico" style="background:' + ic[2] + '"><b>' + ic[1] + '</b><span>' + label(href) + '</span></div>';
-    if (src) {
-      if (/mshots/.test(src)) a.classList.add('shot');
+    var url = src || (fb && fb[0]);
+    if (url) {
+      if (!src && fb[1] !== 'cover') a.classList.add('shot');
       var img = new Image(); img.loading = 'lazy'; img.decoding = 'async'; img.alt = ''; img.referrerPolicy = 'no-referrer';
       img.onerror = function () { a.innerHTML = iconHtml; };
-      img.src = src; a.appendChild(img);
+      if (!src && fb[1] === 'mshot' && !SHOTS[url]) {
+        // the screenshot service first sends a "still making it" picture; check back a few times
+        [6000, 15000, 30000].forEach(function (ms, n) { setTimeout(function () { if (img.isConnected) img.src = url + '&r=' + (n + 1); }, ms); });
+        setTimeout(function () { SHOTS[url] = 1; try { localStorage.setItem('lp:shots', JSON.stringify(SHOTS)); } catch (e) {} }, 31000);
+      }
+      img.src = url; a.appendChild(img);
       var b = document.createElement('span'); b.className = 'pv-badge'; b.textContent = label(href); a.appendChild(b);
     } else {
       a.innerHTML = iconHtml;
     }
     card.insertBefore(a, card.firstChild);
   }
+
+  // Google Sheet mode: look up cover pictures for the cards on screen, a few at a time
+  var finding = false;
+  function findMore(cards) {
+    if (!CANFIND || finding || !loaded || !(window.google && google.script && google.script.run)) return;
+    var need = [];
+    for (var i = 0; i < cards.length && need.length < 15; i++) {
+      var h = linkOf(cards[i]).trim(), k = hash(h);
+      if (!h || MAP[k] || ASKED[k] || ytId(h) || driveId(h) || NOSHOT.test(host(h))) continue;
+      var r = cards[i].getBoundingClientRect(); if (r.bottom < -400 || r.top > innerHeight + 800) continue;
+      ASKED[k] = 1; need.push(h);
+    }
+    if (!need.length) return;
+    finding = true;
+    google.script.run.withSuccessHandler(function (m) {
+      finding = false; var got = false;
+      for (var l in (m || {})) { MAP[hash(String(l).trim())] = m[l] || 'none'; got = true; }
+      if (got) { VER++; scan(); }
+    }).withFailureHandler(function () { finding = false; CANFIND = false; }).findPreviews(need);
+  }
+
   var queued = false;
   function scan() {
     if (queued) return; queued = true;
@@ -488,15 +543,16 @@ function flow(){var k=cl();$('flow').innerHTML=PARTS.map(function(pt){var r=k.fi
       if (document.body.classList.contains('pv-off')) return;
       var cards = document.querySelectorAll('.card:not(.plan)');
       for (var i = 0; i < cards.length; i++) decorate(cards[i]);
+      findMore(cards);
     });
   }
   new MutationObserver(scan).observe(document.body, { childList: true, subtree: true });
-
+  var st; addEventListener('scroll', function () { clearTimeout(st); st = setTimeout(scan, 400); }, { passive: true });
 
   scan();
   if (window.google && google.script && google.script.run) {
-    google.script.run.withSuccessHandler(function (m) { MAP = m || {}; loaded = true; scan(); })
-      .withFailureHandler(function () { loaded = true; scan(); })
+    google.script.run.withSuccessHandler(function (m) { MAP = m || {}; loaded = true; VER++; scan(); })
+      .withFailureHandler(function () { loaded = true; VER++; scan(); })
       .getPreviewMapPlanner();
   }
 })();
